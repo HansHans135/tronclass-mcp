@@ -7,10 +7,10 @@ import logging
 import os
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -54,6 +54,8 @@ class TronClassConfig:
     verify_tls: bool = True
     login_user_agent: str = DEFAULT_LOGIN_USER_AGENT
     api_user_agent: str = DEFAULT_API_USER_AGENT
+    session_cookie: Optional[str] = field(default=None, repr=False)
+    user_id: Optional[int] = None
 
     @classmethod
     def from_env(cls) -> "TronClassConfig":
@@ -61,6 +63,8 @@ class TronClassConfig:
             base_url=os.getenv("TRONCLASS_BASE_URL", DEFAULT_BASE_URL).rstrip("/"),
             username=os.getenv("TRONCLASS_USERNAME"),
             password=os.getenv("TRONCLASS_PASSWORD"),
+            session_cookie=os.getenv("TRONCLASS_SESSION_COOKIE"),
+            user_id=int(os.environ["TRONCLASS_USER_ID"]) if os.getenv("TRONCLASS_USER_ID") else None,
             request_timeout=int(os.getenv("TRONCLASS_TIMEOUT", "30")),
             verify_tls=_env_bool("TRONCLASS_VERIFY_TLS", True),
             login_user_agent=os.getenv("TRONCLASS_LOGIN_USER_AGENT", DEFAULT_LOGIN_USER_AGENT),
@@ -70,7 +74,7 @@ class TronClassConfig:
     def validate_credentials(self) -> None:
         if not self.username or not self.password:
             raise TronClassAuthError(
-                "Missing TronClass credentials. Set TRONCLASS_USERNAME and TRONCLASS_PASSWORD."
+                "Missing TronClass credentials. Set TRONCLASS_SESSION_COOKIE or both TRONCLASS_USERNAME and TRONCLASS_PASSWORD."
             )
 
 
@@ -94,6 +98,7 @@ class TronClassClient:
         self._lock = threading.Lock()
         self._session_id: Optional[str] = None
         self._user_id: Optional[int] = None
+        self._cookie_authenticated = False
 
     @property
     def session_id(self) -> Optional[str]:
@@ -109,6 +114,7 @@ class TronClassClient:
             "base_url": self.config.base_url,
             "user_id": self._user_id,
             "has_session_id": bool(self._session_id),
+            "auth_method": "cookie" if self._cookie_authenticated else "cas",
             "cookie_names": sorted(self.session.cookies.keys()),
             "verify_tls": self.config.verify_tls,
         }
@@ -284,6 +290,13 @@ class TronClassClient:
             form_body=form_body,
             headers=headers,
         )
+        if self.config.session_cookie and (response.status_code == 401 or 300 <= response.status_code < 400):
+            self._cookie_authenticated = False
+            self._session_id = None
+            self._user_id = None
+            raise TronClassAuthError(
+                "TronClass session cookie expired or was rejected. Update TRONCLASS_SESSION_COOKIE and restart the MCP server."
+            )
         if response.status_code == 401 and retry_on_auth:
             logger.info("Session expired; refreshing TronClass login")
             self._ensure_logged_in(force=True)
@@ -328,6 +341,7 @@ class TronClassClient:
             headers=merged_headers,
             timeout=self.config.request_timeout,
             verify=self.config.verify_tls,
+            allow_redirects=not bool(self.config.session_cookie),
         )
         rotated = response.headers.get("x-session-id") or response.headers.get("X-SESSION-ID")
         if rotated:
@@ -336,9 +350,53 @@ class TronClassClient:
 
     def _ensure_logged_in(self, force: bool = False) -> None:
         with self._lock:
-            if self._session_id and not force:
+            if (self._session_id or self._cookie_authenticated) and not force:
                 return
-            self._login_locked()
+            if self.config.session_cookie:
+                self._login_cookie_locked()
+            else:
+                self._login_locked()
+
+    def _login_cookie_locked(self) -> None:
+        """Validate a browser session without exchanging CAS credentials."""
+        self._cookie_authenticated = False
+        self._session_id = None
+        self._user_id = None
+        value = (self.config.session_cookie or "").strip()
+        if value.startswith("session="):
+            value = value[len("session="):]
+        if not value or any(char.isspace() or char in ";,\"" for char in value):
+            raise TronClassAuthError(
+                "Invalid TRONCLASS_SESSION_COOKIE. Provide only the session cookie value or session=VALUE."
+            )
+        base = urlparse(self.config.base_url)
+        if base.scheme not in {"http", "https"} or not base.hostname:
+            raise TronClassAuthError("TRONCLASS_BASE_URL must be an HTTP(S) URL.")
+        self.session.cookies.set(
+            "session", value, domain=base.hostname, path="/", secure=base.scheme == "https"
+        )
+        response = self.session.get(
+            f"{self.config.base_url}/api/todos",
+            headers={"Accept": "application/json", "User-Agent": self.config.api_user_agent},
+            allow_redirects=False,
+            timeout=self.config.request_timeout,
+            verify=self.config.verify_tls,
+        )
+        if response.status_code in {401, 403} or 300 <= response.status_code < 400:
+            raise TronClassAuthError(
+                "TronClass session cookie expired or was rejected. Update TRONCLASS_SESSION_COOKIE and restart the MCP server."
+            )
+        if response.status_code != 200:
+            raise TronClassAuthError(f"Could not validate TronClass session cookie: HTTP {response.status_code}.")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise TronClassAuthError("Session cookie validation returned a non-JSON response; check the cookie and base URL.") from exc
+        if not isinstance(payload, dict) or "todo_list" not in payload:
+            raise TronClassAuthError("Session cookie validation returned an unexpected response; check the cookie and base URL.")
+        self._session_id = response.headers.get("X-SESSION-ID") or response.headers.get("x-session-id")
+        self._user_id = self.config.user_id
+        self._cookie_authenticated = True
 
     def _login_locked(self) -> None:
         self.config.validate_credentials()
@@ -578,7 +636,8 @@ def create_mcp_server(client: Optional[TronClassClient] = None) -> "FastMCP":
             {
                 "server": "tronclass",
                 "base_url": config.base_url,
-                "credentials_configured": bool(config.username and config.password),
+                "credentials_configured": bool(config.session_cookie or (config.username and config.password)),
+                "auth_method": "cookie" if config.session_cookie else "cas",
                 "verify_tls": config.verify_tls,
                 "api_count": TRONCLASS_API_COUNT,
                 "method_count": TRONCLASS_METHOD_COUNT,

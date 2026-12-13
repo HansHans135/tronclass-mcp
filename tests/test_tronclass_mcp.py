@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import requests
 
 import tronclass_mcp
 
@@ -28,7 +29,7 @@ class FakeSession:
     def __init__(self, responses=None):
         self.responses = list(responses or [])
         self.calls = []
-        self.cookies = {"session": "cookie-value"}
+        self.cookies = requests.cookies.RequestsCookieJar()
 
     def _next(self):
         if not self.responses:
@@ -238,6 +239,99 @@ class TestClientLogin:
         )
         with pytest.raises(tronclass_mcp.TronClassError):
             client.request("GET", "/dashboard")
+
+
+class TestCookieLogin:
+    @pytest.mark.parametrize("cookie", ["demo==", "session=demo=="])
+    def test_cookie_login_without_credentials_or_app_session_id(self, cookie):
+        session = FakeSession([
+            FakeResponse(json_data={"todo_list": []}),
+            FakeResponse(json_data={"courses": []}),
+        ])
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(session_cookie=cookie, user_id=42), session=session
+        )
+        status = client.auth_status()
+        assert status["auth_method"] == "cookie"
+        assert status["user_id"] == 42
+        assert not status["has_session_id"]
+        assert "demo==" not in json.dumps(status)
+        assert session.cookies.get("session") == "demo=="
+        prepared = requests.Request("GET", "https://elearn2.fju.edu.tw/api/my-courses").prepare()
+        assert requests.cookies.get_cookie_header(session.cookies, prepared) == "session=demo=="
+        other = requests.Request("GET", "https://example.org/api/todos").prepare()
+        assert requests.cookies.get_cookie_header(session.cookies, other) is None
+        plain = requests.Request("GET", "http://elearn2.fju.edu.tw/api/todos").prepare()
+        assert requests.cookies.get_cookie_header(session.cookies, plain) is None
+        assert client.request("GET", "/api/my-courses")["ok"]
+        assert len(session.calls) == 2
+        assert all(call[0] == "GET" for call in session.calls)
+        assert "x-session-id" not in session.calls[1][2]["headers"]
+
+    def test_cookie_takes_priority_and_accepts_rotated_app_session(self):
+        session = FakeSession([FakeResponse(json_data={"todo_list": []}, headers={"X-SESSION-ID": "rotated"})])
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(session_cookie="demo", username="user", password="pass"), session=session
+        )
+        assert client.auth_status()["auth_method"] == "cookie"
+        assert client.session_id == "rotated"
+        assert len(session.calls) == 1
+        assert session.calls[0][2]["allow_redirects"] is False
+
+    @pytest.mark.parametrize("status", [401, 403, 302])
+    def test_rejected_cookie_does_not_fall_back_to_cas(self, status):
+        session = FakeSession([FakeResponse(status_code=status)])
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(session_cookie="demo", username="user", password="pass"), session=session
+        )
+        with pytest.raises(tronclass_mcp.TronClassAuthError, match="Update TRONCLASS_SESSION_COOKIE"):
+            client.auth_status()
+        assert len(session.calls) == 1
+        assert not client._cookie_authenticated
+
+    @pytest.mark.parametrize("status", [401, 302])
+    def test_expired_cookie_is_not_retried(self, status):
+        session = FakeSession([FakeResponse(json_data={"todo_list": []}), FakeResponse(status_code=status)])
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(session_cookie="demo"), session=session
+        )
+        with pytest.raises(tronclass_mcp.TronClassAuthError, match="expired"):
+            client.request("POST", "/api/uploads", json_body={"name": "test"})
+        assert len(session.calls) == 2
+        assert session.calls[1][2]["allow_redirects"] is False
+        assert not client._cookie_authenticated
+        assert client.session_id is None
+
+    @pytest.mark.parametrize("response", [
+        FakeResponse(text="<html>Login</html>", content_type="text/html"),
+        FakeResponse(json_data={"message": "login required"}),
+        FakeResponse(status_code=500),
+    ])
+    def test_cookie_validation_rejects_unexpected_responses(self, response):
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(session_cookie="demo"), session=FakeSession([response])
+        )
+        with pytest.raises(tronclass_mcp.TronClassAuthError):
+            client.auth_status()
+        assert not client._cookie_authenticated
+
+    @pytest.mark.parametrize("value", ["session=", "session=abc; other=def", "abc\nInjected", '"abc"'])
+    def test_malformed_cookie_rejected_before_network(self, value):
+        session = FakeSession()
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(session_cookie=value), session=session
+        )
+        with pytest.raises(tronclass_mcp.TronClassAuthError, match="Invalid TRONCLASS_SESSION_COOKIE"):
+            client.auth_status()
+        assert session.calls == []
+
+    def test_cookie_configuration_from_environment(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_SESSION_COOKIE", "session=secret")
+        monkeypatch.setenv("TRONCLASS_USER_ID", "42")
+        config = tronclass_mcp.TronClassConfig.from_env()
+        assert config.session_cookie == "session=secret"
+        assert config.user_id == 42
+        assert "secret" not in repr(config)
 
 
 @pytest.mark.skipif(not tronclass_mcp._MCP_SERVER_AVAILABLE, reason="mcp package not installed")

@@ -43,13 +43,36 @@ The server speaks MCP over stdio, so it is normally launched by an MCP client in
 
 | Environment variable | Required | Default | Description |
 |---|---:|---|---|
-| `TRONCLASS_USERNAME` | Yes | — | TronClass/CAS username or student ID. |
-| `TRONCLASS_PASSWORD` | Yes | — | TronClass/CAS password. |
+| `TRONCLASS_USERNAME` | Unless using cookie | — | TronClass/CAS username or student ID. |
+| `TRONCLASS_PASSWORD` | Unless using cookie | — | TronClass/CAS password. |
+| `TRONCLASS_SESSION_COOKIE` | No | — | Browser `session` cookie value, optionally prefixed with `session=`. Takes priority over CAS credentials. |
+| `TRONCLASS_USER_ID` | No | — | Numeric TronClass user ID for tools that need the current user ID when using cookie login. |
 | `TRONCLASS_BASE_URL` | No | `https://elearn2.fju.edu.tw` | TronClass base URL. |
 | `TRONCLASS_TIMEOUT` | No | `30` | HTTP request timeout in seconds. |
 | `TRONCLASS_VERIFY_TLS` | No | `true` | Set to `false`, `0`, `no`, or `off` to disable TLS verification. |
 | `TRONCLASS_LOGIN_USER_AGENT` | No | mobile app UA | User-Agent for CAS login requests. |
 | `TRONCLASS_API_USER_AGENT` | No | mobile/common UA | User-Agent for TronClass API requests. |
+
+### Browser cookie login
+
+Copy the value of the `session` cookie from your signed-in TronClass browser session.
+Set `TRONCLASS_SESSION_COOKIE` in the MCP client's environment (or in `.env` if
+its launcher loads that file):
+
+```dotenv
+TRONCLASS_SESSION_COOKIE="session=YOUR_SESSION_COOKIE"
+# Optional for tools such as submit_homework_uploads:
+# TRONCLASS_USER_ID=12345
+```
+
+A raw value without `session=` is also accepted. Supply only this cookie, not a
+full Cookie header. Cookie login does not require a username or password, and
+takes priority when both are configured. The server validates it with a read-only
+`GET /api/todos` request. It does not require an `X-SESSION-ID` header for browser
+sessions. `auth_status` reports the authentication method without revealing the
+cookie. The user ID is not inferred from the cookie; configure `TRONCLASS_USER_ID`
+if a tool needs it. When the cookie expires, update it and restart the MCP server;
+CAS credential refresh is only used in username/password mode.
 
 ## MCP client setup
 
@@ -213,7 +236,7 @@ The tests use fake sessions and do not contact TronClass.
 
 ### Missing credentials
 
-Set `TRONCLASS_USERNAME` and `TRONCLASS_PASSWORD` in your MCP client configuration or shell.
+Set `TRONCLASS_SESSION_COOKIE`, or both `TRONCLASS_USERNAME` and `TRONCLASS_PASSWORD`, in your MCP client configuration or shell.
 
 ### MCP client cannot start the server
 
@@ -226,7 +249,7 @@ Verify that:
 
 ### Login succeeds but API calls fail
 
-The server retries once on HTTP 401. If failures continue, confirm that the account can log in through the TronClass web/mobile interface and that `TRONCLASS_BASE_URL` is correct.
+In username/password mode, the server retries once on HTTP 401. In cookie mode, replace the expired cookie and restart the server. If failures continue, confirm that the account can log in through the TronClass web/mobile interface and that `TRONCLASS_BASE_URL` is correct.
 
 ### Some endpoints return 403, 404, or 500
 
